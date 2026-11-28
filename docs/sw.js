@@ -1,5 +1,5 @@
 /* Kabar — service worker: cache app shell, notifikasi push, perbaikan langganan otomatis & cek latar belakang */
-const VERSION = 'kabar-v7';
+const VERSION = 'kabar-v8';
 const ASSETS = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/badge-96.png'];
 const DATA = 'kabar-data';   // token+gist (dari aplikasi) & status notifikasi — tidak ikut dihapus saat ganti versi
 const API = 'https://api.github.com';

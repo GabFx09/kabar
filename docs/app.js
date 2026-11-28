@@ -303,9 +303,12 @@ function render() {
 
 function pushBanner() {
   const st = pushState();
+  if (st === 'ok' && /android/i.test(navigator.userAgent) && !isStandalone() && Date.now() - Number(store.get('installHide', 0)) > 7 * 864e5) {
+    return `<div class="push-banner install">📲 <span><b>Pasang Kabar ke layar utama</b> agar notifikasi tidak putus. Chrome otomatis mencabut notifikasi situs yang sering mengirim tapi jarang dibuka — aplikasi yang dipasang <b>dikecualikan</b>.${installEvt ? '' : ' (Chrome ⋮ → <b>Tambahkan ke layar utama</b> / <b>Instal aplikasi</b>)'}</span><span class="pb-act">${installEvt ? '<button class="btn pri" id="btnInstall">Pasang</button>' : ''}<button class="ib pb-x" id="btnInstallHide" title="Sembunyikan 7 hari">✕</button></span></div>`;
+  }
   if (st === 'ok' || st === 'none' || (st !== 'fail' && store.get('bannerHide', '') === st)) return '';
   const msg = {
-    off: '🔕 Notifikasi belum aktif di perangkat ini — pesan baru tidak muncul saat Kabar ditutup.',
+    off: store.get('permLost', '') ? '🔕 Izin notifikasi dicabut (kemungkinan otomatis oleh Chrome karena jarang dibuka). Aktifkan lagi, lalu pasang Kabar ke layar utama agar tidak terulang.' : '🔕 Notifikasi belum aktif di perangkat ini — pesan baru tidak muncul saat Kabar ditutup.',
     fail: '⚠️ Layanan push menolak perangkat ini. Ketuk untuk mendaftarkan ulang.',
     denied: '🔕 Izin notifikasi diblokir. Buka pengaturan situs (ikon gembok) → Notifikasi → Izinkan.',
     ios: '📱 iPhone: tambahkan Kabar ke Layar Utama (Bagikan → Tambahkan ke Layar Utama) agar notifikasi bisa muncul.',
@@ -332,6 +335,10 @@ function listHtml(r) {
 function bindList() {
   const pb = $('#btnPushBanner');
   if (pb) pb.onclick = () => { location.hash = '#/setelan'; enablePush(); };
+  const bi = $('#btnInstall');
+  if (bi) bi.onclick = async () => { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch (e) { /* */ } installEvt = null; render(); };
+  const bih = $('#btnInstallHide');
+  if (bih) bih.onclick = () => { store.set('installHide', Date.now()); render(); };
   const ph = $('#btnPushHide');
   if (ph) ph.onclick = () => { store.set('bannerHide', pushState()); render(); toast('Bisa diaktifkan kapan saja di Setelan'); };
   $$('.crow').forEach((el) => { el.onclick = () => { location.hash = '#/c/' + encodeURIComponent(el.dataset.ch); }; });
@@ -563,6 +570,26 @@ function deviceName() {
   const br = /edg\//i.test(ua) ? 'Edge' : /firefox/i.test(ua) ? 'Firefox' : /chrome/i.test(ua) ? 'Chrome' : /safari/i.test(ua) ? 'Safari' : 'Browser';
   return `${os} · ${br}`;
 }
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const appMode = () => (isStandalone() ? 'app' : 'tab');
+let installEvt = null; // prompt pemasangan Chrome (Android/desktop)
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; try { render(); } catch (err) { /* */ } });
+window.addEventListener('appinstalled', () => { installEvt = null; toast('Kabar terpasang ✓ — buka dari ikon di layar utama'); });
+/** minta penyimpanan permanen agar Chrome tidak menghapus data/langganan Kabar saat memori HP penuh */
+function askPersist() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) { /* */ } }
+/** izin notifikasi hilang padahal dulu aktif (mis. dicabut otomatis oleh Chrome) → catat sekali agar terlihat di diagnosis */
+async function notePermLoss() {
+  if (!S.gid || !('Notification' in window) || Notification.permission === 'granted') return;
+  if (!S.myEndpoint && !store.get('pushWanted', false)) return;
+  if (store.get('permLost', '') === Notification.permission) return;
+  store.set('permLost', Notification.permission);
+  try {
+    await writeFiles(({ cfg }) => {
+      cfg.relog = [...(cfg.relog || []), { t: new Date().toISOString(), dev: deviceName(), why: 'izin', perm: Notification.permission, mode: appMode(), by: 'app' }].slice(-30);
+      return { cfg };
+    });
+  } catch (e) { /* */ }
+}
 function withTimeout(p, ms, msg) {
   return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(msg)), ms))]);
 }
@@ -604,12 +631,15 @@ async function registerBgCheck(reg) {
 /** perbaiki otomatis: bila izin sudah diberikan tapi perangkat tidak/tidak lagi terdaftar di gist, daftar ulang diam-diam */
 let ensuring = false;
 async function ensurePush() {
-  if (ensuring || !S.gid || !pushSupported() || Notification.permission !== 'granted') return;
+  if (pushSupported() && Notification.permission !== 'granted') { notePermLoss(); return; }
+  if (ensuring || !S.gid || !pushSupported()) return;
+  store.del('permLost');
   ensuring = true;
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     if (!reg || !reg.active) return;
     registerBgCheck(reg);
+    askPersist();
     let sub = await reg.pushManager.getSubscription();
     let why = '';
     if (sub && sub.options && sub.options.applicationServerKey) {
@@ -641,7 +671,7 @@ async function ensurePush() {
       const prev = here || all.find((d) => d.endpoint === old) || {};
       cfg.devices = all.filter((d) => d.endpoint !== j.endpoint && d.endpoint !== old);
       cfg.devices.push({ endpoint: j.endpoint, keys: j.keys, name: prev.name || deviceName(), added: prev.added || new Date().toISOString().slice(0, 10), renewed: new Date().toISOString().slice(0, 10) });
-      if (why) cfg.relog = [...(cfg.relog || []), { t: new Date().toISOString(), dev: prev.name || deviceName(), why, by: 'app' }].slice(-30);
+      if (why) cfg.relog = [...(cfg.relog || []), { t: new Date().toISOString(), dev: prev.name || deviceName(), why, mode: appMode(), by: 'app' }].slice(-30);
       wrote = true;
       return { cfg };
     });
@@ -684,7 +714,8 @@ async function enablePush() {
       cfg.blocked = (cfg.blocked || []).filter((x) => x !== j.endpoint);
       return { cfg };
     });
-    S.myEndpoint = j.endpoint; store.set('myEndpoint', j.endpoint); store.set('pushWanted', true);
+    S.myEndpoint = j.endpoint; store.set('myEndpoint', j.endpoint); store.set('pushWanted', true); store.del('permLost');
+    askPersist();
     await swShare();
     await registerBgCheck(reg);
     await sync(true);
@@ -703,7 +734,7 @@ async function diagnose() {
   if (!el) return;
   const row = (k, v, c) => `<div><span>${k}</span><b class="${c}">${v}</b></div>`;
   const ua = navigator.userAgent;
-  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  const standalone = isStandalone();
   let swState = 'tidak ada', subOk = false;
   try {
     const reg = await navigator.serviceWorker.getRegistration();
@@ -726,13 +757,17 @@ async function diagnose() {
   el.innerHTML += row('Push terakhir sampai', me && me.ok ? esc(me.ok) : me && me.fail ? `ditolak ${me.fail}× — sedang diperbaiki` : '–', me && me.ok && !me.fail ? 'ok' : me && me.fail ? 'bad' : '') +
     row('Cek pesan di latar belakang (cadangan)', esc(bg), bg === 'aktif' ? 'ok' : 'warn');
   const wk = (S.cfg.relog || []).filter((x) => x.dev === deviceName() && Date.now() - Date.parse(x.t) < 7 * 864e5);
-  const lost = wk.filter((x) => x.why === 'hilang' || x.why === 'ditolak' || x.why === 'diganti').length;
-  el.innerHTML += row('Langganan dicabut browser (7 hari)', lost ? lost + '×' : 'tidak pernah', lost >= 2 ? 'bad' : lost ? 'warn' : 'ok');
-  if (lost >= 2 && /android/i.test(ua)) {
-    el.innerHTML += `<div style="display:block"><span>Kenapa notifikasi sering putus?</span><small style="display:block;color:var(--text-2);line-height:1.5">Android/Chrome berulang kali mencabut langganan push Kabar. Di Android, izin notifikasi berlaku <b>per alamat situs</b> — Kabar, Radar Saham &amp; Prakiraan Dunia sama-sama di <b>${esc(location.host)}</b>, jadi bila salah satu aplikasi itu notifikasinya dimatikan, Chrome ikut mencabut langganan Kabar.<br>
-      1. Pengaturan Android → Aplikasi → <b>Kabar</b>, <b>Radar Saham</b>, <b>Prakiraan Dunia</b> → Notifikasi: <b>Izinkan</b> (ketiganya).<br>
-      2. Chrome → ⋮ → Setelan → Setelan situs → Notifikasi → pastikan <b>${esc(location.host)}</b> diizinkan.<br>
-      3. Pengaturan → Aplikasi → <b>Chrome</b> (dan Kabar) → Baterai: <b>Tidak dibatasi</b>; matikan "Jeda aktivitas aplikasi jika tidak digunakan".</small></div>`;
+  const lost = wk.filter((x) => ['hilang', 'ditolak', 'diganti', 'izin'].includes(x.why)).length;
+  const asTab = wk.filter((x) => x.mode === 'tab').length, asApp = wk.filter((x) => x.mode === 'app').length;
+  el.innerHTML += row('Langganan dicabut browser (7 hari)', lost ? lost + '×' + (asTab || asApp ? ` (tab ${asTab} · aplikasi ${asApp})` : '') : 'tidak pernah', lost >= 2 ? 'bad' : lost ? 'warn' : 'ok');
+  let persisted = null;
+  try { if (navigator.storage && navigator.storage.persisted) persisted = await navigator.storage.persisted(); } catch (e) { /* */ }
+  if (persisted !== null) el.innerHTML += row('Penyimpanan permanen', persisted ? 'ya' : 'tidak', persisted ? 'ok' : 'warn');
+  if (lost >= 1 && /android/i.test(ua)) {
+    el.innerHTML += `<div style="display:block"><span>Kenapa notifikasi sering putus?</span><small style="display:block;color:var(--text-2);line-height:1.5">Penyebab paling mungkin: fitur Chrome yang <b>otomatis mencabut izin notifikasi</b> situs yang mengirim banyak notifikasi tapi jarang dibuka. Kabar menerima ±10–20 notifikasi/hari dari Radar Saham &amp; Prakiraan Dunia, jadi mudah terkena. Saat izin dicabut, langganan push ikut terhapus. Setelah izin diberikan lagi, langganan lama tetap tidak kembali.<br>
+      1. <b>${standalone ? 'Sudah dipasang ✓' : 'Pasang Kabar ke layar utama'}</b> (Chrome ⋮ → Tambahkan ke layar utama / Instal aplikasi) lalu <b>selalu buka dari ikon itu</b>. Aplikasi yang dipasang tidak terkena pencabutan otomatis.<br>
+      2. Chrome → ⋮ → Setelan → Setelan situs → Notifikasi → pastikan <b>${esc(location.host)}</b> diizinkan. Di <b>Privasi dan keamanan → Safety Check / Pemeriksaan keamanan</b>, matikan pencabutan izin otomatis bila ada pilihannya.<br>
+      3. Pengaturan Android → Aplikasi → Chrome (dan Kabar) → Baterai: <b>Tidak dibatasi</b>; matikan "Jeda aktivitas aplikasi jika tidak digunakan".</small></div>`;
   }
   const log = (S.cfg.pushlog || []).slice(-4).reverse();
   if (log.length) el.innerHTML += `<div style="display:block"><span>Penolakan push terakhir</span>${log.map((l) => `<small style="display:block;color:var(--text-3)">${esc(String(l.t || '').slice(0, 16).replace('T', ' '))} · ${esc(l.dev || '')} · HTTP ${esc(l.code ?? '?')} · ${esc(l.ch || '')}</small>`).join('')}</div>`;
