@@ -1,5 +1,5 @@
 /* Kabar — service worker: cache app shell, notifikasi push, perbaikan langganan otomatis & cek latar belakang */
-const VERSION = 'kabar-v8';
+const VERSION = 'kabar-v9';
 const ASSETS = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/badge-96.png'];
 const DATA = 'kabar-data';   // token+gist (dari aplikasi) & status notifikasi — tidak ikut dihapus saat ganti versi
 const API = 'https://api.github.com';
@@ -47,7 +47,7 @@ async function readGist(auth) {
     if (!f) return def;
     let c = f.content;
     if (f.truncated) c = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
-    try { return JSON.parse(c || 'null') || def; } catch (e) { return def; }
+    try { return JSON.parse(c || 'null') || def; } catch (e) { throw new Error('isi ' + name + ' tidak terbaca'); }
   };
   return { cfg: await load(CONFIG_FILE, { devices: [], channels: {} }), box: await load(MSG_FILE, { messages: [] }) };
 }

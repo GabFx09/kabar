@@ -28,6 +28,10 @@ const S = {
   msgs: store.get('msgs', []),
   read: store.get('read', {}),          // { saluran: timestamp terakhir dibaca }
   myEndpoint: store.get('myEndpoint', ''),
+  outbox: store.get('outbox', []),      // pesan sendiri: disimpan sampai pasti ada di gist (lihat flushOutbox)
+  drafts: store.get('drafts', {}),      // tulisan yang belum dikirim, per chat
+  ver: 0,                               // updated_at gist terbaru yang pernah dilihat (untuk mengenali salinan basi)
+  sep: null,                            // { ch, t } batas "belum dibaca" selama chat terbuka
   synced: 0, syncing: false, q: '',
   key: null, dec: {}, files: {}, att: {},   // enkripsi, cache dekripsi, berkas gist, lampiran
 };
@@ -152,20 +156,30 @@ function hydrateImages() {
 
 /* ------------------------------------------------------------ GitHub Gist */
 async function gh(path, opt = {}) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), opt.method === 'PATCH' ? 60000 : 25000);
+  try {
   const res = await fetch('https://api.github.com' + path, Object.assign({}, opt, {
+    signal: ctl.signal,
     headers: Object.assign({ Authorization: 'Bearer ' + S.token, Accept: 'application/vnd.github+json' }, opt.body ? { 'Content-Type': 'application/json' } : {}),
     cache: 'no-store',
   }));
   if (!res.ok) throw new Error(res.status === 401 ? 'token tidak valid / kedaluwarsa' : res.status === 403 ? 'akses ditolak (scope gist?) atau batas API' : 'HTTP ' + res.status);
-  return res.json();
+  return await res.json();
+  } catch (e) { throw e.name === 'AbortError' ? new Error('koneksi terlalu lama') : e; } finally { clearTimeout(to); }
 }
 async function readFiles(g) {
   const load = async (name, def) => {
     const f = g.files[name];
     if (!f) return def;
     let c = f.content;
-    if (f.truncated) c = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
-    try { return JSON.parse(c || 'null') || def; } catch (e) { return def; }
+    if (f.truncated) {
+      const r = await fetch(f.raw_url, { cache: 'no-store' });
+      if (!r.ok) throw new Error('gagal membaca ' + name);
+      c = await r.text();
+    }
+    // isi rusak/terpotong TIDAK boleh dianggap kosong — tulisan berikutnya akan menghapus semua pesan
+    try { return JSON.parse(c || 'null') || def; } catch (e) { throw new Error('isi ' + name + ' tidak terbaca'); }
   };
   return { cfg: await load(CONFIG_FILE, { devices: [], channels: {} }), box: await load(MSG_FILE, { messages: [] }) };
 }
@@ -199,11 +213,14 @@ async function sync(force) {
   try {
     const g = await gh('/gists/' + S.gid);
     const { cfg, box } = await readFiles(g);
+    if (!isFresh(g)) return false; // salinan lebih lama dari yang sudah kita punya (dibaca sebelum tulisan kita selesai)
     S.files = Object.fromEntries(Object.entries(g.files).map(([k, f]) => [k, f.raw_url]));
-    const msgs = (box.messages || []).filter((m) => m && m.id && m.t);
-    const changed = msgs.length !== S.msgs.length || (msgs.at(-1) || {}).id !== (S.msgs.at(-1) || {}).id || JSON.stringify(cfg) !== JSON.stringify(S.cfg);
-    S.msgs = msgs; S.cfg = Object.assign({ devices: [], channels: {} }, cfg);
-    store.set('msgs', msgs.slice(-1500)); store.set('cfg', S.cfg);
+    const was = JSON.stringify([S.msgs, S.cfg]);
+    S.cfg = Object.assign({ devices: [], channels: {} }, cfg);
+    S.srv = (box.messages || []).map((m) => m && m.id);
+    S.msgs = withOutbox((box.messages || []).filter((m) => m && m.id && m.t));
+    const changed = JSON.stringify([S.msgs, S.cfg]) !== was;
+    store.set('msgs', S.msgs.slice(-1500)); store.set('cfg', S.cfg);
     mergeRead();
     S.synced = Date.now();
     await initCrypto();
@@ -211,21 +228,106 @@ async function sync(force) {
     return changed || dec;
   } finally { S.syncing = false; }
 }
-async function writeFiles(mutate) {
+/** false bila jawaban API lebih lama dari versi yang sudah pernah kita lihat/tulis */
+function isFresh(g) {
+  const t = Date.parse(g.updated_at || '') || 0;
+  if (t && t < S.ver) return false;
+  if (t) S.ver = t;
+  return true;
+}
+/* Semua tulisan antre satu per satu: dua baca-ubah-tulis bersamaan saling menimpa (pesan hilang). */
+let writeQ = Promise.resolve();
+function writeFiles(mutate) {
+  const p = writeQ.then(() => writeNow(mutate));
+  writeQ = p.catch(() => {});
+  return p;
+}
+async function writeNow(mutate) {
   // baca versi terbaru dulu agar tidak menimpa pesan yang baru masuk
-  const g = await gh('/gists/' + S.gid);
+  let g, ok = false;
+  for (let i = 0; i < 5 && !ok; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 1000 * i));
+    g = await gh('/gists/' + S.gid);
+    ok = isFresh(g);
+  }
+  if (!ok) throw new Error('server belum sinkron, coba lagi');
   const cur = await readFiles(g);
   const res = mutate(cur) || {};
   const files = {};
   if (res.cfg) files[CONFIG_FILE] = { content: JSON.stringify(res.cfg, null, 1) };
   if (res.box) files[MSG_FILE] = { content: JSON.stringify(res.box) };
   if (!Object.keys(files).length) return;
-  await gh('/gists/' + S.gid, { method: 'PATCH', body: JSON.stringify({ files }) });
+  isFresh(await gh('/gists/' + S.gid, { method: 'PATCH', body: JSON.stringify({ files }) }));
   if (res.cfg) { S.cfg = res.cfg; store.set('cfg', S.cfg); }
-  if (res.box) { S.msgs = res.box.messages; store.set('msgs', S.msgs); }
+  if (res.box) {
+    const sent = new Set(res.box.messages.map((m) => m.id));
+    S.outbox.forEach((o) => { if (sent.has(o.m.id)) o.sent = o.sent || Date.now(); });
+    saveOutbox();
+    S.msgs = withOutbox(res.box.messages); store.set('msgs', S.msgs.slice(-1500));
+  }
 }
 
+/* ------------------------------------------------------------ kotak keluar
+   Pesan yang ditulis di perangkat ini disimpan lokal dan tetap tampil walau gist yang dibaca belum memuatnya.
+   Yang belum terkirim dicoba lagi otomatis dengan id yang sama (tidak bisa dobel). Pesan yang sudah terkirim
+   dijaga 1 hari: bila tertimpa penulis lain, dituliskan kembali. */
+const OUTBOX_KEEP = 864e5;
+function saveOutbox() { store.set('outbox', S.outbox); }
+function withOutbox(msgs) {
+  const del = new Set(S.cfg.deleted || []);
+  const n0 = S.outbox.length;
+  S.outbox = S.outbox.filter((o) => !del.has(o.m.id) && !(o.sent && Date.now() - o.sent > OUTBOX_KEEP));
+  if (S.outbox.length !== n0) saveOutbox();
+  const out = msgs.filter((m) => !del.has(m.id));
+  const have = new Set(out.map((m) => m.id));
+  const add = S.outbox.filter((o) => !have.has(o.m.id)).map((o) => o.m);
+  if (!add.length) return out;
+  add.forEach((m) => { // sisipkan sesuai waktu
+    let i = out.length;
+    while (i > 0 && Date.parse(out[i - 1].t) > Date.parse(m.t)) i--;
+    out.splice(i, 0, m);
+  });
+  return out;
+}
+function isPending(id) { const o = S.outbox.find((x) => x.m.id === id); return !!o && !o.sent; }
+let flushing = null;
+function flushOutbox() {
+  if (flushing) return flushing.then(() => (S.outbox.some((o) => !o.sent) ? flushOutbox() : null));
+  if (!S.outbox.length || !S.gid) return Promise.resolve();
+  flushing = writeFiles(({ cfg, box }) => {
+    const del = new Set(cfg.deleted || []);
+    const all = box.messages || [], have = new Set(all.map((m) => m.id));
+    const oldest = all.length >= 1400 ? Date.parse(all[0].t) : 0; // jangan hidupkan lagi yang terpotong batas 1500
+    const add = S.outbox.map((o) => o.m).filter((m) => !have.has(m.id) && !del.has(m.id) && Date.parse(m.t) > oldest);
+    S.outbox.forEach((o) => { if (have.has(o.m.id)) o.sent = o.sent || Date.now(); });
+    saveOutbox();
+    if (!add.length) return null;
+    const merged = [...all];
+    add.forEach((m) => { let i = merged.length; while (i > 0 && Date.parse(merged[i - 1].t) > Date.parse(m.t)) i--; merged.splice(i, 0, m); });
+    return { box: { messages: merged.slice(-1500), updated: new Date().toISOString() } };
+  }).finally(() => { flushing = null; });
+  return flushing;
+}
+/** hapus pesan: dicatat juga di cfg.deleted agar tidak dikembalikan kotak keluar perangkat lain */
+function deleteMsgs(pick) {
+  S.outbox = S.outbox.filter((o) => !pick(o.m)); saveOutbox();
+  return writeFiles(({ cfg, box }) => {
+    const gone = (box.messages || []).filter(pick);
+    const mine = gone.filter((m) => m.from === 'me' && Date.now() - Date.parse(m.t) < 3 * OUTBOX_KEEP).map((m) => m.id);
+    const res = { box: { messages: (box.messages || []).filter((m) => !pick(m)), updated: new Date().toISOString() } };
+    if (mine.length) { cfg.deleted = [...(cfg.deleted || []), ...mine].slice(-300); res.cfg = cfg; }
+    return res;
+  });
+}
+function setDraft(ch, v) { if (v) S.drafts[ch] = v; else delete S.drafts[ch]; store.set('drafts', S.drafts); }
+
 /* ------------------------------------------------------------ status dibaca (tersinkron) */
+/** tandai dibaca hanya bila memang ada pesan baru & layar sedang dilihat — kalau tidak, dua perangkat yang
+    membuka chat yang sama saling memicu tulisan "dibaca" tanpa henti */
+function seeChat(ch) {
+  if (document.visibilityState !== 'visible') return;
+  if (S.msgs.some((m) => (m.ch || 'Umum') === ch && m.from !== 'me' && Date.parse(m.t) > (S.read[ch] || 0))) markRead(ch);
+}
 function markRead(ch) {
   S.read[ch] = Date.now();
   store.set('read', S.read);
@@ -288,17 +390,45 @@ const ICON = {
   gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>',
 };
 
+/** gambar ulang. Bila chat/tampilan yang sama masih terbuka, hanya bagian yang berubah yang diperbarui:
+    kotak tulis, posisi scroll, dan isian setelan tidak disentuh. */
 function render() {
   const app = $('#app');
   if (!S.token || !S.gid) return renderWelcome(app);
   const r = route();
+  const key = r.view + '|' + (r.ch || '');
+  const same = app.dataset.key === key && $('.pane-list', app);
+  if (same && r.view === 'chat' && $('#msgs')) {
+    updateList(r);
+    updateChat(r.ch);
+    seeChat(r.ch); setBadge();
+    return;
+  }
+  if (same && r.view === 'set' && $$('.pane-chat input').some((i) => (i.type === 'password' || i.type === 'text') && i.value)) {
+    updateList(r); setBadge();
+    return;
+  }
+  const keep = $('.chats', app) ? $('.chats', app).scrollTop : 0;
+  const setBody = same && r.view === 'set' ? $$('.pane-chat, .pane-chat *').filter((e) => e.scrollTop).map((e) => [e.className, e.scrollTop]) : [];
+  if (r.view !== 'chat') S.sep = null;
   app.dataset.view = r.view;
+  app.dataset.key = key;
   app.innerHTML = `<section class="pane-list">${listHtml(r)}</section>
     <section class="pane-chat ${r.view === 'list' ? 'empty-pane' : ''}">${r.view === 'chat' ? chatHtml(r.ch) : r.view === 'set' ? settingsHtml() : '<div class="empty"><b>Pilih chat</b>Pesan dari skrip &amp; aplikasi Anda tampil per saluran.</div>'}</section>`;
   bindList();
+  $('.chats').scrollTop = keep;
   if (r.view === 'chat') bindChat(r.ch);
-  if (r.view === 'set') bindSettings();
+  if (r.view === 'set') { bindSettings(); setBody.forEach(([c, t]) => { const e = $$('.pane-chat, .pane-chat *').find((x) => x.className === c); if (e) e.scrollTop = t; }); }
   setBadge();
+}
+/** perbarui daftar chat tanpa mengganggu kotak cari & posisi scroll */
+function updateList(r) {
+  const el = $('.chats');
+  if (!el) return;
+  const h = rowsHtml(r);
+  if (el._h !== h) { const t = el.scrollTop; el.innerHTML = h; el._h = h; el.scrollTop = t; bindRows(); }
+  const pb = pushBanner(), slot = $('#pbSlot');
+  if (slot && slot._h !== pb) { slot.innerHTML = pb; slot._h = pb; bindBanner(); }
 }
 
 function pushBanner() {
@@ -315,24 +445,31 @@ function pushBanner() {
   }[st];
   return `<div class="push-banner ${st}">${msg}<span class="pb-act">${st === 'off' || st === 'fail' ? '<button class="btn pri" id="btnPushBanner">Aktifkan</button>' : ''}${st !== 'fail' ? '<button class="ib pb-x" id="btnPushHide" title="Sembunyikan">✕</button>' : ''}</span></div>`;
 }
-function listHtml(r) {
+function rowsHtml(r) {
   const q = S.q.trim().toLowerCase();
   let list = channels();
   if (q) list = list.filter((c) => c.name.toLowerCase().includes(q) || S.msgs.some((m) => (m.ch || 'Umum') === c.name && msgText(view(m)).toLowerCase().includes(q)));
+  return list.map((c) => {
+      const meta = S.cfg.channels[c.name] || {};
+      const draft = S.drafts[c.name] && !(r.view === 'chat' && r.ch === c.name);
+      return `<div class="crow ${r.view === 'chat' && r.ch === c.name ? 'on' : ''}" data-ch="${esc(c.name)}">${avatar(c.name)}
+        <div style="min-width:0"><div class="nm">${esc(c.name)} ${meta.mute ? ICON.mute : ''}</div><div class="prev">${draft ? '<span style="color:var(--bad)">Draf: </span>' + esc(S.drafts[c.name].replace(/\s+/g, ' ').slice(0, 80)) : preview(c.last)}</div></div>
+        <div class="side"><div class="tm">${c.last ? shortTime(c.last.t) : ''}</div>${c.unread ? `<div class="cnt ${meta.mute ? 'muted' : ''}">${c.unread > 99 ? '99+' : c.unread}</div>` : meta.pin ? `<div class="tm">${ICON.pin}</div>` : ''}</div></div>`;
+    }).join('') || '<div class="empty">Tidak ditemukan.</div>';
+}
+function listHtml(r) {
   return `<div class="bar"><div class="brand"><span class="brand-mark">KB</span><span class="brand-txt"><b>KABAR</b><small>MESSAGE TERMINAL</small></span></div>
       <div class="clock" id="clock">${clockTxt()}</div>
       <button class="ib" id="btnSet" title="Setelan">${ICON.gear}</button></div>
-    ${pushBanner()}
+    <div id="pbSlot">${pushBanner()}</div>
     <label class="search">${ICON.search}<input id="q" placeholder="Cari chat atau pesan" value="${esc(S.q)}"></label>
-    <div class="chats">${list.map((c) => {
-      const meta = S.cfg.channels[c.name] || {};
-      return `<div class="crow ${r.view === 'chat' && r.ch === c.name ? 'on' : ''}" data-ch="${esc(c.name)}">${avatar(c.name)}
-        <div style="min-width:0"><div class="nm">${esc(c.name)} ${meta.mute ? ICON.mute : ''}</div><div class="prev">${preview(c.last)}</div></div>
-        <div class="side"><div class="tm">${c.last ? shortTime(c.last.t) : ''}</div>${c.unread ? `<div class="cnt ${meta.mute ? 'muted' : ''}">${c.unread > 99 ? '99+' : c.unread}</div>` : meta.pin ? `<div class="tm">${ICON.pin}</div>` : ''}</div></div>`;
-    }).join('') || '<div class="empty">Tidak ditemukan.</div>'}</div>
+    <div class="chats">${rowsHtml(r)}</div>
     <button class="fab" id="btnNew" title="Chat baru">+ CHAT</button>`;
 }
-function bindList() {
+function bindRows() {
+  $$('.crow').forEach((el) => { el.onclick = () => { location.hash = '#/c/' + encodeURIComponent(el.dataset.ch); }; });
+}
+function bindBanner() {
   const pb = $('#btnPushBanner');
   if (pb) pb.onclick = () => { location.hash = '#/setelan'; enablePush(); };
   const bi = $('#btnInstall');
@@ -341,25 +478,30 @@ function bindList() {
   if (bih) bih.onclick = () => { store.set('installHide', Date.now()); render(); };
   const ph = $('#btnPushHide');
   if (ph) ph.onclick = () => { store.set('bannerHide', pushState()); render(); toast('Bisa diaktifkan kapan saja di Setelan'); };
-  $$('.crow').forEach((el) => { el.onclick = () => { location.hash = '#/c/' + encodeURIComponent(el.dataset.ch); }; });
+}
+function bindList() {
+  bindBanner();
+  bindRows();
   $('#btnSet').onclick = () => { location.hash = '#/setelan'; };
   $('#btnNew').onclick = () => {
     const n = (prompt('Nama chat / saluran baru (mis. "Belanja", "Server", "Ide")') || '').trim().slice(0, 60);
     if (n) location.hash = '#/c/' + encodeURIComponent(n);
   };
   const q = $('#q');
-  q.oninput = () => { S.q = q.value; const pos = q.selectionStart; render(); const nq = $('#q'); nq.focus(); nq.setSelectionRange(pos, pos); };
+  q.oninput = () => { S.q = q.value; updateList(route()); };
 }
 
-function chatHtml(ch) {
-  const meta = S.cfg.channels[ch] || {};
+/** isi chat sebagai daftar [kunci, html] — dipakai untuk menggambar awal & memperbarui sebagian */
+function chatItems(ch) {
   const list = S.msgs.filter((m) => (m.ch || 'Umum') === ch);
-  const lastRead = S.read[ch] || 0;
-  let out = '', day = '', sep = false;
+  if (!S.sep || S.sep.ch !== ch) S.sep = { ch, t: S.read[ch] || 0 };
+  const lastRead = S.sep.t;
+  const items = [];
+  let day = '', sep = false;
   list.forEach((m) => {
     const dl = dayLabel(m.t);
-    if (dl !== day) { out += `<div class="day">${esc(dl)}</div>`; day = dl; }
-    if (!sep && lastRead && m.from !== 'me' && Date.parse(m.t) > lastRead) { out += '<div class="newsep">Pesan belum dibaca</div>'; sep = true; }
+    if (dl !== day) { items.push(['d:' + new Date(m.t).toDateString() + items.length, `<div class="day">${esc(dl)}</div>`]); day = dl; }
+    if (!sep && lastRead && m.from !== 'me' && Date.parse(m.t) > lastRead) { items.push(['sep', '<div class="newsep">Pesan belum dibaca</div>']); sep = true; }
     const v = view(m);
     const body = v.html ? cleanHtml(v.html) : fmtText(v.text || '');
     let img = '';
@@ -368,50 +510,142 @@ function chatHtml(ch) {
     const btns = (v.btn || []).length ? (m.resp
       ? `<div class="resp">✓ ${esc(m.resp.a)} · ${hhmm(m.resp.t)}</div>`
       : `<div class="btns">${v.btn.map((b) => `<button data-btn="${esc(b)}" data-mid="${esc(m.id)}">${esc(b)}</button>`).join('')}</div>`) : '';
-    out += `<div class="bub ${m.from === 'me' ? 'me' : 'bot'} ${m.prio === 'tinggi' ? 'hi' : ''}" data-id="${esc(m.id)}"><div>
+    items.push([m.id, `<div class="bub ${m.from === 'me' ? 'me' : 'bot'} ${m.prio === 'tinggi' ? 'hi' : ''}" data-id="${esc(m.id)}"><div>
       ${v.title ? `<div class="t">${m.prio === 'tinggi' ? '❗ ' : ''}${esc(v.title)}</div>` : ''}${img}
-      <span class="x">${body}</span><span class="m">${m.enc ? '🔒 ' : ''}${hhmm(m.t)}${m.from === 'me' ? ' ✓✓' : ''}</span>
-      ${v.url && /^https?:/i.test(v.url) ? `<a class="lnk" href="${esc(v.url)}" target="_blank" rel="noopener">Buka tautan ↗</a>` : ''}${btns}</div></div>`;
+      <span class="x">${body}</span><span class="m">${m.enc ? '🔒 ' : ''}${hhmm(m.t)}${m.from === 'me' ? (isPending(m.id) ? ' <i class="pend" title="Belum terkirim — dicoba lagi otomatis">🕓</i>' : ' ✓✓') : ''}</span>
+      ${v.url && /^https?:/i.test(v.url) ? `<a class="lnk" href="${esc(v.url)}" target="_blank" rel="noopener">Buka tautan ↗</a>` : ''}${btns}</div></div>`]);
   });
-  const n = list.length;
+  return items;
+}
+function chatSub(ch) {
+  const n = S.msgs.filter((m) => (m.ch || 'Umum') === ch).length;
+  return `${n} pesan${(S.cfg.channels[ch] || {}).mute ? ' · dibisukan' : ''}${S.key ? ' · 🔒 e2e' : ''}`;
+}
+function emptyChat(ch) {
+  return `<div class="empty"><b>${esc(ch)}</b>${ch === NOTES ? 'Tulis catatan untuk diri sendiri — tersinkron ke semua perangkat.' : 'Belum ada pesan. Kirim dari skrip dengan <code>--saluran "' + esc(ch) + '"</code>, atau tulis di bawah.'}</div>`;
+}
+function atBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 40; }
+/** samakan isi #msgs dengan daftar pesan: simpul yang tidak berubah dibiarkan, posisi baca dipertahankan */
+function updateChat(ch, toBottom) {
+  const box = $('#msgs');
+  if (!box) return;
+  const items = chatItems(ch);
+  if (!items.length) items.push(['empty', emptyChat(ch)]);
+  const stick = toBottom || box._stick;
+  const top = box.getBoundingClientRect().top;
+  const anchor = stick ? null : [...box.children].find((e) => e._k && e.getBoundingClientRect().bottom > top);
+  const ay = anchor ? anchor.getBoundingClientRect().top : 0;
+  const ak = anchor && anchor._k;
+  const old = new Map([...box.children].filter((e) => e._k).map((e) => [e._k, e]));
+  const had = box._n || 0;
+  let cur = box.firstChild, touched = false;
+  items.forEach(([k, h]) => {
+    let el = old.get(k);
+    if (el && el._h === h) old.delete(k);
+    else {
+      const t = document.createElement('template');
+      t.innerHTML = h.trim();
+      const ne = t.content.firstElementChild;
+      ne._k = k; ne._h = h;
+      if (el) { if (cur === el) cur = el.nextSibling; el.remove(); old.delete(k); }
+      el = ne; touched = true;
+    }
+    while (cur && cur._k && old.has(cur._k) && !items.some((x) => x[0] === cur._k)) { const x = cur; cur = cur.nextSibling; old.delete(x._k); x.remove(); touched = true; }
+    if (cur === el) cur = cur.nextSibling;
+    else { box.insertBefore(el, cur); touched = true; }
+  });
+  old.forEach((e) => { e.remove(); touched = true; });
+  const bots = S.msgs.filter((m) => (m.ch || 'Umum') === ch && m.from !== 'me').length;
+  box._n = bots;
+  const sub = $('#chTitle small');
+  if (sub) sub.textContent = chatSub(ch);
+  if (touched) hydrateImages();
+  if (stick) { box.scrollTop = box.scrollHeight; box._stick = true; }
+  else {
+    const a = ak && [...box.children].find((e) => e._k === ak);
+    if (a) { const dy = a.getBoundingClientRect().top - ay; if (Math.abs(dy) > 1) box.scrollTop += dy; }
+    if (bots > had) { box._new = (box._new || 0) + bots - had; }
+  }
+  downBtn(box);
+}
+function downBtn(box) {
+  const b = $('#btnDown');
+  if (!b) return;
+  if (box._stick) box._new = 0;
+  b.classList.toggle('hidden', !!box._stick);
+  b.textContent = box._new ? `↓ ${box._new} baru` : '↓';
+}
+function chatHtml(ch) {
   return `<div class="bar"><button class="ib" id="btnBack" title="Kembali">${ICON.back}</button>${avatar(ch, true)}
-      <div class="ttl" id="chTitle"><b>${esc(ch)}</b><small>${n} pesan${meta.mute ? ' · dibisukan' : ''}${S.key ? ' · 🔒 e2e' : ''}</small></div>
+      <div class="ttl" id="chTitle"><b>${esc(ch)}</b><small>${chatSub(ch)}</small></div>
       <button class="ib" id="btnMenu" title="Menu">${ICON.menu}</button></div>
-    <div class="msgs" id="msgs">${out || `<div class="empty"><b>${esc(ch)}</b>${ch === NOTES ? 'Tulis catatan untuk diri sendiri — tersinkron ke semua perangkat.' : 'Belum ada pesan. Kirim dari skrip dengan <code>--saluran "' + esc(ch) + '"</code>, atau tulis di bawah.'}</div>`}</div>
+    <div class="msgs-wrap"><div class="msgs" id="msgs"></div><button class="to-down hidden" id="btnDown" type="button" title="Ke pesan terakhir">↓</button></div>
     <form class="composer" id="composer"><span class="pr">&gt;</span><textarea id="txt" rows="1" placeholder="Tulis pesan atau /bantuan" enterkeyhint="send"></textarea>
       <button class="send" title="Kirim">KIRIM</button></form>`;
 }
 function bindChat(ch) {
   const box = $('#msgs');
-  box.scrollTop = box.scrollHeight;
-  markRead(ch); setBadge();
+  updateChat(ch, true);
+  // buka di batas "belum dibaca" bila pesan barunya lebih dari satu layar
+  const nsep = $('.newsep', box);
+  if (nsep) { const y = nsep.getBoundingClientRect().top - box.getBoundingClientRect().top; if (y < 0) { box.scrollTop += y - 8; box._stick = atBottom(box); } }
+  box._w = box.clientHeight;
+  box.addEventListener('scroll', () => {
+    if (box.clientHeight !== box._w) return; // akibat keyboard muncul/hilang, bukan digeser pengguna
+    box._stick = atBottom(box); downBtn(box);
+  }, { passive: true });
+  if ('ResizeObserver' in window) new ResizeObserver(() => { const s = box._stick; box._w = box.clientHeight; if (s) box.scrollTop = box.scrollHeight; }).observe(box);
+  box.addEventListener('load', () => { if (box._stick) box.scrollTop = box.scrollHeight; }, true); // gambar selesai dimuat
+  $('#btnDown').onclick = () => { box._stick = true; box.scrollTop = box.scrollHeight; downBtn(box); };
+  downBtn(box);
+  seeChat(ch); setBadge();
   $('#btnBack').onclick = () => { location.hash = '#/'; };
   const txt = $('#txt');
-  txt.oninput = () => { txt.style.height = 'auto'; txt.style.height = Math.min(140, txt.scrollHeight) + 'px'; };
-  txt.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && matchMedia('(min-width: 860px)').matches) { e.preventDefault(); $('#composer').requestSubmit(); } };
+  const fit = () => { txt.style.height = 'auto'; txt.style.height = Math.min(140, txt.scrollHeight) + 'px'; };
+  txt.value = S.drafts[ch] || '';
+  if (txt.value) fit();
+  txt.oninput = () => { fit(); setDraft(ch, txt.value); };
+  const clear = () => { txt.value = ''; setDraft(ch, ''); fit(); };
+  let sending = false;
+  txt.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(min-width: 860px)').matches) { e.preventDefault(); $('#composer').requestSubmit(); } };
   $('#composer').onsubmit = async (e) => {
     e.preventDefault();
     const v = txt.value.trim();
-    if (!v) return;
-    if (v.startsWith('/') && await slashCommand(v, ch)) { txt.value = ''; return; }
-    const m = { id: 'u' + Date.now(), t: new Date().toISOString(), ch, from: 'me' };
-    if (S.key) { m.enc = await encObj(S.key, { text: v.slice(0, 6000) }); S.dec[m.id] = { text: v.slice(0, 6000) }; }
-    else if (S.cfg.crypto) { toast('Buka kunci enkripsi dulu di Setelan'); return; }
-    else m.text = v.slice(0, 6000);
-    S.msgs.push(m); txt.value = ''; render();
-    try { await writeFiles(({ box }) => ({ box: { messages: [...(box.messages || []).filter((x) => x.id !== m.id), m].slice(-1500), updated: m.t } })); }
-    catch (err) { toast('Gagal menyimpan: ' + err.message); }
+    if (!v || sending) return;
+    sending = true; // ketuk KIRIM dua kali tidak mengirim dua pesan
+    try {
+      if (v.startsWith('/')) {
+        let done;
+        try { done = await slashCommand(v, ch); } catch (err) { toast('Gagal: ' + err.message); return; }
+        if (done) { clear(); return; }
+      }
+      if (!S.key && S.cfg.crypto) { toast('Buka kunci enkripsi dulu di Setelan'); return; }
+      const body = v.slice(0, 6000);
+      const m = { id: 'u' + Date.now(), t: new Date().toISOString(), ch, from: 'me' };
+      if (S.key) { m.enc = await encObj(S.key, { text: body }); S.dec[m.id] = { text: body }; }
+      else m.text = body;
+      S.outbox.push({ m }); saveOutbox();
+      S.msgs = withOutbox(S.msgs); store.set('msgs', S.msgs.slice(-1500));
+      clear();
+    } finally { sending = false; }
+    S.sep = { ch, t: Date.now() };
+    if (box.isConnected) updateChat(ch, true);
+    updateList(route());
+    flushOutbox().then(() => render()).catch((err) => toast('Belum terkirim (' + err.message + ') — tersimpan di perangkat, dicoba lagi otomatis'));
   };
   $('#btnMenu').onclick = () => chatMenu(ch);
-  hydrateImages();
-  $$('[data-btn]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); answer(b.dataset.mid, b.dataset.btn, ch); }; });
-  $$('img.att').forEach((im) => { im.onclick = () => { if (im.src) openSheet(`<img src="${im.src}" style="width:100%">`); }; });
-  $$('.bub[data-id]').forEach((b) => {
-    b.oncontextmenu = (e) => { e.preventDefault(); msgMenu(b.dataset.id); };
-    let t;
-    b.ontouchstart = () => { t = setTimeout(() => msgMenu(b.dataset.id), 550); };
-    b.ontouchend = b.ontouchmove = () => clearTimeout(t);
+  // satu pendengar untuk semua pesan (isi #msgs diperbarui sebagian)
+  box.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-btn]');
+    if (b) { e.stopPropagation(); answer(b.dataset.mid, b.dataset.btn, ch); return; }
+    const im = e.target.closest('img.att');
+    if (im && im.src) openSheet(`<img src="${im.src}" style="width:100%">`);
   });
+  const bubOf = (e) => e.target.closest('.bub[data-id]');
+  box.addEventListener('contextmenu', (e) => { const b = bubOf(e); if (b) { e.preventDefault(); msgMenu(b.dataset.id); } });
+  let hold;
+  box.addEventListener('touchstart', (e) => { const b = bubOf(e); clearTimeout(hold); if (b) hold = setTimeout(() => msgMenu(b.dataset.id), 550); }, { passive: true });
+  ['touchend', 'touchmove', 'touchcancel', 'scroll'].forEach((n) => box.addEventListener(n, () => clearTimeout(hold), { passive: true }));
   $('#chTitle').onclick = () => chatMenu(ch);
 }
 async function slashCommand(v, ch) {
@@ -503,7 +737,7 @@ function sysNote(ch, text) {
   const box = $('#msgs');
   if (!box) return;
   box.insertAdjacentHTML('beforeend', `<div class="bub sys"><div>${fmtText(text)}</div></div>`);
-  box.scrollTop = box.scrollHeight;
+  box._stick = true; box.scrollTop = box.scrollHeight;
 }
 function msgMenu(id) {
   const m = S.msgs.find((x) => x.id === id);
@@ -520,7 +754,7 @@ function msgMenu(id) {
       try { await navigator.clipboard.writeText(txt); toast('Disalin'); } catch (e) { prompt('Salin:', txt); }
     } else if (b.dataset.a === 'link') window.open(m.url, '_blank', 'noopener');
     else {
-      try { await writeFiles(({ box }) => ({ box: { messages: (box.messages || []).filter((x) => x.id !== id), updated: new Date().toISOString() } })); toast('Pesan dihapus'); render(); }
+      try { await deleteMsgs((x) => x.id === id); toast('Pesan dihapus'); render(); }
       catch (e) { toast('Gagal: ' + e.message); }
     }
   }; });
@@ -541,7 +775,7 @@ async function chatAction(a, ch) {
       if (a === 'read') { markRead(ch); render(); return; }
       if (a === 'clear') {
         if (!confirm(`Hapus semua pesan di "${ch}"? Tidak bisa dibatalkan.`)) return;
-        await writeFiles(({ box }) => ({ box: { messages: (box.messages || []).filter((m) => (m.ch || 'Umum') !== ch), updated: new Date().toISOString() } }));
+        await deleteMsgs((m) => (m.ch || 'Umum') === ch);
         toast('Chat dikosongkan'); render(); return;
       }
       await writeFiles(({ cfg }) => {
@@ -925,7 +1159,7 @@ function bindSettings() {
   $('#btnSync').onclick = () => sync(true).then(() => { toast('Tersinkron'); render(); }).catch((e) => toast('Gagal: ' + e.message));
   $('#btnOut').onclick = () => {
     if (!confirm('Keluar dari Kabar di perangkat ini? Pesan tetap tersimpan di gist Anda.')) return;
-    ['token', 'gid', 'login', 'cfg', 'msgs', 'read', 'myEndpoint', 'pushWanted'].forEach((k) => store.del(k));
+    ['token', 'gid', 'login', 'cfg', 'msgs', 'read', 'myEndpoint', 'pushWanted', 'outbox', 'drafts'].forEach((k) => store.del(k));
     try { caches.delete(SWDATA); } catch (e) { /* */ }
     location.hash = '#/'; location.reload();
   };
@@ -970,11 +1204,12 @@ async function refresh() {
     const ch = await sync();
     if (ch || Date.now() - healedAt > 5 * 60 * 1000) { healedAt = Date.now(); swShare().then(ensurePush); }
     if (ch) {
-      const r = route();
-      const typing = document.activeElement && document.activeElement.id === 'txt' && document.activeElement.value;
-      if (!typing) render(); else setBadge();
-      if (r.view === 'chat') { const b = $('#msgs'); if (b) b.scrollTop = b.scrollHeight; }
-    }
+      const typing = route().view === 'list' && document.activeElement && document.activeElement.id === 'q';
+      if (typing) { updateList(route()); setBadge(); } else render();
+    } else if (route().view === 'chat') { seeChat(route().ch); setBadge(); }
+    // kirim ulang yang tertunda / pulihkan catatan sendiri yang tertimpa penulis lain
+    const have = new Set(S.srv || []);
+    if (S.outbox.some((o) => !o.sent || (S.srv && !have.has(o.m.id)))) { await flushOutbox(); render(); }
   } catch (e) { if (/token/.test(e.message)) toast(e.message); }
 }
 render();

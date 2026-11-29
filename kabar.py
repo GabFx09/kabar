@@ -106,11 +106,14 @@ def _read(token, gid):
             return default
         content = f.get("content")
         if f.get("truncated"):
-            content = requests.get(f["raw_url"], timeout=30).text
+            raw = requests.get(f["raw_url"], timeout=30)
+            if not raw.ok:
+                raise KabarError(f"gagal membaca {name}: HTTP {raw.status_code}")
+            content = raw.content.decode("utf-8")
         try:
             return json.loads(content or "null") or default
-        except ValueError:
-            return default
+        except ValueError as e:  # jangan dianggap kosong: tulisan berikutnya akan menghapus semua pesan
+            raise KabarError(f"isi {name} tidak terbaca") from e
     return load(CONFIG_FILE, {"devices": [], "channels": {}}), load(MSG_FILE, {"messages": []})
 
 
